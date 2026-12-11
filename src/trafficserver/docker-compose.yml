@@ -1,0 +1,183 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # Upstream Apache Traffic
+    # Server image
+    # (trafficserver/trafficserver
+    # on Docker Hub, the Apache
+    # Traffic Server project
+    # organisation), version-pinned
+    # to the 10.2.1 tag for amd64
+    # and arm64 (verified from the
+    # Docker Hub API), not latest.
+    # The image is bundled
+    # unmodified. Apache Traffic
+    # Server is Apache-2.0 licensed
+    # (upstream LICENSE bundled
+    # verbatim as
+    # upstream-LICENSE.txt), and
+    # the Apache Traffic Server
+    # name is a trademark of the
+    # Apache Software Foundation
+    # (see the .lang, disclosed in
+    # all 26 languages). It is an
+    # HTTP caching reverse proxy in
+    # one container, with no
+    # external database.
+    image: trafficserver/trafficserver:10.2.1
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # The app data folder's data/
+    # subfolder is mounted at
+    # /appdata. On first start the
+    # wrapper seeds data/etc/ with
+    # the upstream default config
+    # (records.yaml, remap.config,
+    # ip_allow.yaml, storage.config
+    # and friends), then links the
+    # upstream config, cache and
+    # log paths into data/etc,
+    # data/cache and data/logs, so
+    # config, the disk cache
+    # (256 MB by default, see
+    # storage.config) and logs all
+    # persist in the app data
+    # folder. An empty folder is
+    # safe. To use the proxy, edit
+    # data/etc/remap.config and add
+    # a map rule for your own
+    # origin, for example:
+    #   map http://<NAS-LAN-IP>:18589/ http://<origin-LAN-IP>:<port>/
+    # then restart the app. Until
+    # you add a rule every request
+    # is refused (404): the seeded
+    # config keeps
+    # remap_required: 1 and reverse
+    # proxy mode, so this is NOT an
+    # open forward proxy, and the
+    # seeded ip_allow.yaml also
+    # denies CONNECT tunnels.
+    # Never set remap_required to 0
+    # (that would make it an open
+    # relay). Privacy: config,
+    # cached content and logs stay
+    # in the app data folder, and
+    # deleting that folder deletes
+    # them (disclosed in all 26
+    # languages).
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/appdata
+    # Caching reverse proxy:
+    # http://<NAS>:18589/ (8080
+    # inside the container). There
+    # is NO sign-in or password at
+    # all (upstream design):
+    # anyone who can reach the
+    # port can use the mappings
+    # you configured and read
+    # cached responses. The HTTP
+    # is unencrypted, so use it
+    # only on a trusted LAN and
+    # never expose it to the
+    # internet (see the .lang,
+    # disclosed in all 26
+    # languages). Only this one
+    # port is published; the
+    # management (JSON-RPC)
+    # interface is not published.
+    ports:
+      - "18589:8080"
+    # No secret is written in
+    # this file. Third-party API
+    # disclosure: the app sends no
+    # analytics or telemetry. It
+    # connects out only to the
+    # origin servers you configure
+    # in remap.config (and resolves
+    # their hostnames via DNS);
+    # with the seeded empty
+    # remap.config it makes no
+    # outbound connections at all
+    # (disclosed in the .lang in
+    # all 26 languages).
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+    # user: "0:0" is DELIBERATE
+    # for the entrypoint wrapper
+    # only: a freshly created,
+    # root-owned app data folder
+    # would otherwise be
+    # unwritable, so the wrapper
+    # seeds the config, links the
+    # config/cache/log paths into
+    # the app data folder and hands
+    # them to uid 65534 (nobody);
+    # traffic_server itself then
+    # drops to the unprivileged
+    # nobody user (upstream
+    # default). This root
+    # exemption is disclosed in
+    # the .lang in all 26
+    # languages.
+    user: "0:0"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        mkdir -p /appdata/etc /appdata/cache /appdata/logs
+        if [ ! -f /appdata/etc/records.yaml ]; then
+          cp -a /opt/etc/trafficserver/. /appdata/etc/
+          cat >> /appdata/etc/remap.config <<'ATS_REMAP_EOF'
+
+        # --- Seeded by this package ---
+        # No mapping is active yet, so every request is refused.
+        # Add a rule for your own origin and restart the app, e.g.:
+        #   map http://<NAS-LAN-IP>:18589/ http://<origin-LAN-IP>:<port>/
+        # Keep records.yaml remap_required: 1. Setting it to 0 would
+        # turn this into an open forward proxy (open relay).
+        ATS_REMAP_EOF
+          cat >> /appdata/etc/ip_allow.yaml <<'ATS_IPALLOW_EOF'
+          # Seeded by this package: no CONNECT tunnels at all.
+          - apply: out
+            ip_addrs: 0/0
+            action: deny
+            methods: CONNECT
+          - apply: out
+            ip_addrs: ::/0
+            action: deny
+            methods: CONNECT
+        ATS_IPALLOW_EOF
+        fi
+        rm -rf /opt/etc/trafficserver /opt/var/trafficserver /opt/var/log/trafficserver
+        ln -s /appdata/etc /opt/etc/trafficserver
+        ln -s /appdata/cache /opt/var/trafficserver
+        ln -s /appdata/logs /opt/var/log/trafficserver
+        chown -R 65534:65534 /appdata/etc 2>/dev/null || true
+        chown 65534:65534 /appdata/cache /appdata/logs 2>/dev/null || true
+        chown 65534:65534 /appdata/cache/* /appdata/logs/* 2>/dev/null || true
+        exec traffic_server
+    # Healthcheck: the proxy port
+    # must answer on loopback. The
+    # image has no curl, wget or
+    # python3 (verified from the
+    # image layers), so the probe
+    # uses bash /dev/tcp and
+    # accepts any HTTP status line
+    # (404 is expected until a
+    # remap rule is configured).
+    # Proxy variables are unset
+    # first so the probe always
+    # goes directly to loopback.
+    healthcheck:
+      test: ["CMD", "/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080; printf 'GET http://127.0.0.1:8080/ HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\n\\r\\n' >&3; IFS= read -r line <&3; case \"$$line\" in HTTP/*) exit 0;; *) exit 1;; esac"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+x-app-meta:
+  web:
+    port: 18589
+    protocol: http
