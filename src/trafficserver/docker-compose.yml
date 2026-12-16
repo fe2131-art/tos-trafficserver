@@ -31,23 +31,30 @@ services:
     # The app data folder's data/
     # subfolder is mounted at
     # /appdata. On first start the
-    # wrapper seeds data/etc/ with
+    # wrapper seeds
+    # data/etc/trafficserver/ with
     # the upstream default config
     # (records.yaml, remap.config,
     # ip_allow.yaml, storage.config
-    # and friends), then links the
-    # upstream config, cache and
-    # log paths into data/etc,
-    # data/cache and data/logs, so
-    # config, the disk cache
+    # and friends). traffic_server
+    # runs with --run-root=/appdata,
+    # so its config, disk cache
     # (256 MB by default, see
-    # storage.config) and logs all
-    # persist in the app data
-    # folder. An empty folder is
+    # data/etc/trafficserver/storage.config)
+    # and logs live under
+    # data/etc/trafficserver,
+    # data/var/trafficserver and
+    # data/var/log/trafficserver;
+    # the image's /opt paths are
+    # never modified. Older versions
+    # used data/cache and data/logs;
+    # those folders are no longer
+    # used (left in place,
+    # harmless). An empty folder is
     # safe. To use the proxy, edit
-    # data/etc/remap.config and add
-    # a map rule for your own
-    # origin, for example:
+    # data/etc/trafficserver/remap.config
+    # and add a map rule for your
+    # own origin, for example:
     #   map http://<NAS-LAN-IP>:18589/ http://<origin-LAN-IP>:<port>/
     # then restart the app. Until
     # you add a rule every request
@@ -103,33 +110,42 @@ services:
     # all 26 languages).
     environment:
       - TZ=${TZ:-Asia/Shanghai}
-    # user: "0:0" is DELIBERATE
-    # for the entrypoint wrapper
-    # only: a freshly created,
-    # root-owned app data folder
-    # would otherwise be
-    # unwritable, so the wrapper
-    # seeds the config, links the
-    # config/cache/log paths into
-    # the app data folder and hands
-    # them to uid 65534 (nobody);
-    # traffic_server itself then
-    # drops to the unprivileged
-    # nobody user (upstream
-    # default). This root
-    # exemption is disclosed in
-    # the .lang in all 26
+    # Non-root (uid 1000) by design
+    # (V1 rectification, 10.2.1-1):
+    # the wrapper seeds the config
+    # and generates runroot.yaml,
+    # then runs traffic_server with
+    # --run-root=/appdata as uid
+    # 1000. Upstream skips its
+    # privilege drop when started
+    # non-root, so no root start
+    # and no nobody drop are
+    # needed. The image's /opt
+    # paths are never modified.
+    # The TOS installer chowns the
+    # data folder to this UID. No
+    # privileged mode, host
+    # networking, extra
+    # capabilities or docker
+    # socket. This non-root run is
+    # disclosed in all 26
     # languages.
-    user: "0:0"
+    user: "1000:1000"
     entrypoint:
       - /bin/sh
       - -c
       - |
         set -e
-        mkdir -p /appdata/etc /appdata/cache /appdata/logs
-        if [ ! -f /appdata/etc/records.yaml ]; then
-          cp -a /opt/etc/trafficserver/. /appdata/etc/
-          cat >> /appdata/etc/remap.config <<'ATS_REMAP_EOF'
+        mkdir -p /appdata/var/trafficserver /appdata/var/log/trafficserver /appdata/share
+        if [ ! -f /appdata/etc/trafficserver/records.yaml ] && [ -f /appdata/etc/records.yaml ]; then
+          echo '[entrypoint] Migrating existing config from /appdata/etc to /appdata/etc/trafficserver'
+          mkdir -p /appdata/etc/trafficserver
+          (cd /appdata/etc && tar cf - --exclude=./trafficserver . | tar xf - -C /appdata/etc/trafficserver)
+        fi
+        mkdir -p /appdata/etc/trafficserver
+        if [ ! -f /appdata/etc/trafficserver/records.yaml ]; then
+          cp -a /opt/etc/trafficserver/. /appdata/etc/trafficserver/
+          cat >> /appdata/etc/trafficserver/remap.config <<'ATS_REMAP_EOF'
 
         # --- Seeded by this package ---
         # No mapping is active yet, so every request is refused.
@@ -138,7 +154,7 @@ services:
         # Keep records.yaml remap_required: 1. Setting it to 0 would
         # turn this into an open forward proxy (open relay).
         ATS_REMAP_EOF
-          cat >> /appdata/etc/ip_allow.yaml <<'ATS_IPALLOW_EOF'
+          cat >> /appdata/etc/trafficserver/ip_allow.yaml <<'ATS_IPALLOW_EOF'
           # Seeded by this package: no CONNECT tunnels at all.
           - apply: out
             ip_addrs: 0/0
@@ -150,14 +166,16 @@ services:
             methods: CONNECT
         ATS_IPALLOW_EOF
         fi
-        rm -rf /opt/etc/trafficserver /opt/var/trafficserver /opt/var/log/trafficserver
-        ln -s /appdata/etc /opt/etc/trafficserver
-        ln -s /appdata/cache /opt/var/trafficserver
-        ln -s /appdata/logs /opt/var/log/trafficserver
-        chown -R 65534:65534 /appdata/etc 2>/dev/null || true
-        chown 65534:65534 /appdata/cache /appdata/logs 2>/dev/null || true
-        chown 65534:65534 /appdata/cache/* /appdata/logs/* 2>/dev/null || true
-        exec traffic_server
+        cat > /appdata/runroot.yaml <<'ATS_RUNROOT_EOF'
+        prefix: /appdata
+        sysconfdir: /appdata/etc/trafficserver
+        datadir: /appdata/share
+        localstatedir: /appdata/var
+        runtimedir: /appdata/var/trafficserver
+        logdir: /appdata/var/log/trafficserver
+        cachedir: /appdata/var/trafficserver
+        ATS_RUNROOT_EOF
+        exec traffic_server --run-root=/appdata
     # Healthcheck: the proxy port
     # must answer on loopback. The
     # image has no curl, wget or
